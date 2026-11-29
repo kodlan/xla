@@ -1,0 +1,50 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: triton_test_correctness --abs_error_bound=1e-6 --rel_error_bound=1e-6 %s
+
+// The reduced dimension merges [24,3,2,64]. A single tile of it, padded to
+// 16384 elements, is not a contiguous tile of the bitcast operand because 3 is
+// not a power of two, so the reduction is tiled with 2 * 64 elements.
+
+region {
+  p0 = f32[] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT add = f32[] add(p0, p1)
+}
+
+fusion {
+  p = f32[24,3,2,64] parameter(0)
+  bitcast = f32[9216] bitcast(p)
+  c = f32[] constant(0)
+  ROOT reduce = f32[] reduce(bitcast, c), dimensions={0}, to_apply=region
+}
+
+ENTRY main {
+  p = f32[24,3,2,64] parameter(0)
+  ROOT fusion = f32[] fusion(p), kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":[]}],
+          "sequential_tile_sizes":["128"],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}
+
+// CHECK-DAG:  #[[$MAP_0:.+]] = #xla.indexing_map<"(d0) -> (d0 / 3), domain: d0 in [0, 71]">
+// CHECK-DAG:  #[[$MAP_1:.+]] = #xla.indexing_map<"(d0) -> (d0 mod 3), domain: d0 in [0, 71]">
+// CHECK-DAG:  %[[C0:.*]] = arith.constant 0 : index
+// CHECK-DAG:  %[[C72:.*]] = arith.constant 72 : index
+// CHECK-DAG:  %[[INIT:.*]] = arith.constant dense<0.000000e+00> : tensor<128xf32>
+
+// CHECK: %[[FOR:.*]] = scf.for %[[IV:.*]] = %[[C0]] to %[[C72]] step
+// CHECK-SAME: iter_args(%[[ACC:.*]] = %[[INIT]]) -> (tensor<128xf32>) {
+// CHECK:   %[[OFFSET_0:.*]] = xla.apply_indexing #[[$MAP_0]](%[[IV]])
+// CHECK:   %[[OFFSET_1:.*]] = xla.apply_indexing #[[$MAP_1]](%[[IV]])
+// CHECK:   %[[EXTRACT:.*]] = xtile.extract %{{.*}}[%[[OFFSET_0]], %[[OFFSET_1]], %[[C0]], %[[C0]]] [1, 1, 2, 64] [1, 1, 1, 1] : memref<24x3x2x64xf32> -> tensor<1x1x2x64xf32>
+// CHECK:   %[[RESHAPE:.*]] = tt.reshape %[[EXTRACT]] : tensor<1x1x2x64xf32> -> tensor<128xf32>
+// CHECK:   %[[COMBINE:.*]] = arith.addf %[[ACC]], %[[RESHAPE]] : tensor<128xf32>
+// CHECK:   scf.yield %[[COMBINE]] : tensor<128xf32>
+// CHECK: }
+// CHECK: "tt.reduce"(%[[FOR]]) <{axis = 0 : i32}>

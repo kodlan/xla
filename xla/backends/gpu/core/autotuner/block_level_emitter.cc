@@ -156,11 +156,15 @@ BlockLevelEmitterBackend::GetSupportedConfigs(const HloInstruction& instr) {
   auto fusion_adaptor =
       HloFusionAdaptor::ForInstruction(Cast<HloFusionInstruction>(&instr));
 
+  // Unlike the fusion passes, which form a Triton fusion as soon as a tiling
+  // exists, this only offers configs next to those of other backends. So
+  // reduction loops, which can be slower than a native emitter, are allowed.
   ABSL_ASSIGN_OR_RETURN(
       TopKTiledRunTimeDataOrError tiled_runtime_data,
       indexing_performance_model_
           .TryFindTopKBestTilingsForFusionAsync(
-              *fusion_adaptor, num_configs, TilingSearchExecutor(thread_pool_))
+              *fusion_adaptor, num_configs, TilingSearchExecutor(thread_pool_),
+              /*allow_reduction_loop_fallback=*/true)
           .Await());
 
   std::vector<std::unique_ptr<BackendConfig>> configs;

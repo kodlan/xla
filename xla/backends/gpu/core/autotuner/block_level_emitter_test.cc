@@ -395,6 +395,39 @@ TEST_F(TritonBlockLevelFusionEmitterBackendTest,
 }
 
 TEST_F(TritonBlockLevelFusionEmitterBackendTest,
+       GetSupportedConfigsTilesReductionThatCannotBeTiledInOnePiece) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+add {
+  p0 = f32[] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT add = f32[] add(p0, p1)
+}
+
+fused_reduce {
+  p0 = f32[24,3,2,64]{3,2,1,0} parameter(0)
+  bitcast = f32[9216]{0} bitcast(p0)
+  c0 = f32[] constant(0)
+  ROOT reduce = f32[] reduce(bitcast, c0), dimensions={0}, to_apply=add
+}
+
+ENTRY main {
+  p0 = f32[24,3,2,64]{3,2,1,0} parameter(0)
+  ROOT fusion = f32[] fusion(p0), kind=kInput, calls=fused_reduce
+})"));
+  const HloInstruction& fusion =
+      *module->entry_computation()->root_instruction();
+  // The reduced dimension merges [24,3,2,64], so the reduction cannot be tiled
+  // in one piece. It is tiled with 2 * 64 elements.
+  ASSERT_OK_AND_ASSIGN(auto configs, backend_.GetSupportedConfigs(fusion));
+  ASSERT_FALSE(configs.empty());
+  for (const std::unique_ptr<BackendConfig>& config : configs) {
+    EXPECT_THAT(config->block_level().sequential_tile_sizes(),
+                ElementsAre(128));
+  }
+}
+
+TEST_F(TritonBlockLevelFusionEmitterBackendTest,
        IsSupportedHonorsSameShapeMultiOutputFusionFlag) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(R"(

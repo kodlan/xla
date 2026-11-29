@@ -1316,6 +1316,24 @@ absl::StatusOr<std::optional<TiledRunTimeData>> EstimateTiledRunTimeDataImpl(
   return TiledRunTimeData{estimate_run_time_data, block_level_parameters};
 }
 
+// Returns whether `reduce` can be emitted as a loop over tiles of its
+// reduction dimension.
+//
+// Tiled reduction loops accumulate across iterations in the output element
+// type, which below 32 bits is only exact for min/max. Other reducers produce
+// wrong results: e.g. a bf16 sum stops growing once the accumulator is much
+// larger than the partial sum of one iteration.
+bool CanTileReduction(const HloInstruction& reduce) {
+  const PrimitiveType type = reduce.shape().element_type();
+  if (!primitive_util::IsFloatingPointType(type) ||
+      primitive_util::BitWidth(type) > 16) {
+    return true;
+  }
+  const std::optional<ReductionKind> kind =
+      MatchReductionComputation(reduce.to_apply());
+  return kind == ReductionKind::MIN || kind == ReductionKind::MAX;
+}
+
 // Returns the tile sizes to consider for the reduction dimension `dim`: its
 // full size (untiled), plus one smaller size if tiling is expected to pay off.
 std::vector<int64_t> SelectReductionTileSizes(
@@ -1335,18 +1353,8 @@ std::vector<int64_t> SelectReductionTileSizes(
   if (reduction_size <= 64 || minor_parallel_elements < 32) {
     return {reduction_size};
   }
-  // Tiled reduction loops accumulate across iterations in the output element
-  // type, which below 32 bits is only exact for min/max. Other reducers produce
-  // wrong results: e.g. a bf16 sum stops growing once the accumulator is much
-  // larger than the partial sum of one iteration.
-  const PrimitiveType type = dim.hlo->shape().element_type();
-  if (primitive_util::IsFloatingPointType(type) &&
-      primitive_util::BitWidth(type) <= 16) {
-    const std::optional<ReductionKind> kind =
-        MatchReductionComputation(dim.hlo->to_apply());
-    if (kind != ReductionKind::MIN && kind != ReductionKind::MAX) {
-      return {reduction_size};
-    }
+  if (!CanTileReduction(*dim.hlo)) {
+    return {reduction_size};
   }
   // A loop of 16 to 31 iterations for any dimension size: the tile that has to
   // fit in registers is at least 16 times smaller than the untiled one, so the
@@ -1354,6 +1362,24 @@ std::vector<int64_t> SelectReductionTileSizes(
   const int64_t tiled_size =
       absl::bit_floor(static_cast<uint64_t>(reduction_size / 16));
   return {reduction_size, tiled_size};
+}
+
+// Returns the tile sizes that the tiling search considers for `dim`.
+absl::StatusOr<std::vector<int64_t>> SelectTileSizes(
+    const TilingSpace::DimensionInfo& dim, bool tile_reduction_dims) {
+  if (dim.type == TilingSpace::DimensionSemantics::kSequential) {
+    if (dim.hlo->opcode() == HloOpcode::kReduce) {
+      if (!tile_reduction_dims) {
+        return std::vector<int64_t>{dim.dimension_size};
+      }
+      return SelectReductionTileSizes(dim);
+    }
+    if (dim.hlo->opcode() == HloOpcode::kScan &&
+        dim.dimension_size <= kMaxRowLocalScanDimSize) {
+      return std::vector<int64_t>{dim.dimension_size};
+    }
+  }
+  return GetPowerOf2TileSizesInRange(dim.dimension_size);
 }
 
 // Whether the tiling search for `fusion_adaptor` should enumerate tile sizes
@@ -1519,67 +1545,122 @@ absl::StatusOr<std::optional<TiledRunTimeData>> EvaluateCandidate(
   return tiled_run_time_data;
 }
 
-tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsWithTilingSpace(
-    const HloFusionAdaptor& fusion_adaptor, int top_k, tsl::Executor* executor,
+// Returns whether tile propagation accepts `padded_tile_sizes`.
+absl::StatusOr<bool> CanPropagateTiles(
+    const HloFusionAdaptor& fusion_adaptor, const BaseTilingSpace& base,
+    absl::Span<const int64_t> padded_tile_sizes,
+    MlirContextPool* mlir_context_pool) {
+  ABSL_ASSIGN_OR_RETURN(PooledOrFallbackMlirContext context,
+                        BorrowMlirContextOr(mlir_context_pool,
+                                            base.tiling_space->mlir_context()));
+  std::unique_ptr<TilingSpace> tiling_space =
+      base.tiling_space->Clone(context.get());
+  ABSL_RETURN_IF_ERROR(tiling_space->AssignTileSizes(padded_tile_sizes));
+  return TiledHloComputation::Tile(fusion_adaptor, std::move(tiling_space))
+      .ok();
+}
+
+// The longest reduction loop that `GetReductionFallbackTilings` creates. Every
+// iteration has a fixed cost, so longer loops are much slower than the native
+// emitters. Empirical.
+constexpr int64_t kMaxFallbackReductionLoopIterations = 128;
+
+// Returns the tilings to try when no candidate is valid. A reduction of a
+// bitcast or reshape that tile propagation rejects at its full size (the
+// reduced dimension merges dimensions, and one of them other than the outermost
+// is not a power of two) gets the largest power of two that is valid with all
+// other tile sizes set to 1.
+absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>>
+GetReductionFallbackTilings(
+    const HloFusionAdaptor& fusion_adaptor,
+    const std::shared_ptr<const BaseTilingSpace>& base,
+    MlirContextPool* mlir_context_pool,
+    const se::DeviceDescription& device_info,
+    const HloCostAnalysis::ShapeSizeFunction& shape_size,
+    absl::FunctionRef<int64_t(const HloInstruction*)> flops_fn) {
+  // The reductions that may get a smaller tile, with their index in a tiling.
+  // Tilings have no entry for replica dimensions.
+  const llvm::SmallVector<TilingSpace::DimensionInfo, 4> dimensions =
+      base->tiling_space->dimensions();
+  llvm::SmallVector<std::pair<int64_t, const TilingSpace::DimensionInfo*>, 2>
+      reductions;
+  int64_t num_tile_sizes = 0;
+  for (const TilingSpace::DimensionInfo& dim : dimensions) {
+    if (dim.type == TilingSpace::DimensionSemantics::kReplica) {
+      continue;
+    }
+    const int64_t index = num_tile_sizes++;
+    if (dim.type == TilingSpace::DimensionSemantics::kSequential &&
+        dim.hlo->opcode() == HloOpcode::kReduce && dim.dimension_size > 1 &&
+        HloPredicateIsOp<HloOpcode::kBitcast, HloOpcode::kReshape>(
+            dim.hlo->operand(0)) &&
+        CanTileReduction(*dim.hlo)) {
+      reductions.emplace_back(index, &dim);
+    }
+  }
+  if (reductions.empty()) {
+    return std::vector<llvm::SmallVector<int64_t, 4>>{};
+  }
+
+  // If tiles of one element cannot be propagated, no tile size helps.
+  llvm::SmallVector<int64_t, 4> tile_sizes(num_tile_sizes, 1);
+  ABSL_ASSIGN_OR_RETURN(
+      bool can_propagate_unit_tiles,
+      CanPropagateTiles(fusion_adaptor, *base, tile_sizes, mlir_context_pool));
+  if (!can_propagate_unit_tiles) {
+    return std::vector<llvm::SmallVector<int64_t, 4>>{};
+  }
+
+  absl::flat_hash_map<TiledDimId, int64_t> fallback_tile_sizes;
+  for (const auto& [index, dim] : reductions) {
+    tile_sizes[index] = llvm::PowerOf2Ceil(dim->dimension_size);
+    ABSL_ASSIGN_OR_RETURN(bool can_propagate_full_tile,
+                          CanPropagateTiles(fusion_adaptor, *base, tile_sizes,
+                                            mlir_context_pool));
+    // Try the powers of two below the dimension size, largest first.
+    while (!can_propagate_full_tile && tile_sizes[index] > 1) {
+      tile_sizes[index] /= 2;
+      if (CeilOfRatio(dim->dimension_size, tile_sizes[index]) >
+          kMaxFallbackReductionLoopIterations) {
+        break;
+      }
+      ABSL_ASSIGN_OR_RETURN(
+          std::optional<TiledRunTimeData> run_time_data,
+          EvaluateCandidate(fusion_adaptor, base, tile_sizes, mlir_context_pool,
+                            device_info, shape_size, flops_fn));
+      if (run_time_data.has_value()) {
+        fallback_tile_sizes[dim->id] = tile_sizes[index];
+        break;
+      }
+    }
+    tile_sizes[index] = 1;
+  }
+  if (fallback_tile_sizes.empty()) {
+    return std::vector<llvm::SmallVector<int64_t, 4>>{};
+  }
+  return base->tiling_space->GetValidTilings(
+      [&](const TilingSpace::DimensionInfo& dim)
+          -> absl::StatusOr<std::vector<int64_t>> {
+        if (auto it = fallback_tile_sizes.find(dim.id);
+            it != fallback_tile_sizes.end()) {
+          return std::vector<int64_t>{it->second};
+        }
+        return SelectTileSizes(dim, /*tile_reduction_dims=*/true);
+      });
+}
+
+// Evaluates `tilings` on `executor` and returns the `top_k` best ones. If none
+// of them is valid and `allow_fallback` is set, evaluates the tilings of
+// `GetReductionFallbackTilings` instead.
+tsl::Future<TopKTiledRunTimeDataOrError> FindTopKBestTilings(
+    const HloFusionAdaptor& fusion_adaptor,
+    std::shared_ptr<const BaseTilingSpace> base,
+    absl::Span<const llvm::SmallVector<int64_t, 4>> tilings,
+    bool allow_fallback, int top_k, tsl::Executor* executor,
     std::function<int64_t(const HloInstruction*)> flops_fn,
-    mlir::MLIRContext* mlir_context, MlirContextPool* mlir_context_pool,
+    MlirContextPool* mlir_context_pool,
     const se::DeviceDescription& device_info,
     HloCostAnalysis::ShapeSizeFunction shape_size) {
-  CHECK(executor == &tsl::InlineExecutor::Instance() ||
-        mlir_context_pool != nullptr || mlir_context->isMultithreadingEnabled())
-      << "Concurrent tiling evaluation requires either an MlirContextPool or "
-         "an MLIRContext with multithreading enabled.";
-
-  // When a context pool is provided, borrow a context for the base TilingSpace
-  // as well, since this function may be called concurrently with the same
-  // single-threaded `mlir_context`. Candidates clone from the base TilingSpace
-  // asynchronously, so the context stays borrowed until the last candidate
-  // releases `base`.
-  ABSL_ASSIGN_OR_RETURN(PooledOrFallbackMlirContext context,
-                        BorrowMlirContextOr(mlir_context_pool, mlir_context));
-  auto base = std::make_shared<BaseTilingSpace>(
-      BaseTilingSpace{std::move(context), nullptr});
-  ABSL_ASSIGN_OR_RETURN(
-      base->tiling_space,
-      TilingSpace::Create(fusion_adaptor, base->context.get()));
-
-  // `sequential_tile_sizes` has one entry per sequential dimension, and
-  // `SelectReductionTileSizes` only handles reductions over one dimension.
-  // TODO(b/534676634): Support multi-dimension reductions.
-  const bool tile_reduction_dims =
-      ShouldTileReductionDimensions(fusion_adaptor) &&
-      absl::c_all_of(
-          base->tiling_space->dimensions(),
-          [](const TilingSpace::DimensionInfo& dim) {
-            return dim.type != TilingSpace::DimensionSemantics::kSequential ||
-                   (dim.hlo->opcode() == HloOpcode::kReduce &&
-                    dim.hlo->dimensions().size() == 1);
-          });
-  ABSL_ASSIGN_OR_RETURN(
-      auto tilings,
-      base->tiling_space->GetValidTilings(
-          [tile_reduction_dims](const TilingSpace::DimensionInfo& dim)
-              -> absl::StatusOr<std::vector<int64_t>> {
-            if (dim.type == TilingSpace::DimensionSemantics::kSequential) {
-              if (dim.hlo->opcode() == HloOpcode::kReduce) {
-                if (!tile_reduction_dims) {
-                  return std::vector<int64_t>{dim.dimension_size};
-                }
-                return SelectReductionTileSizes(dim);
-              }
-              if (dim.hlo->opcode() == HloOpcode::kScan &&
-                  dim.dimension_size <= kMaxRowLocalScanDimSize) {
-                return std::vector<int64_t>{dim.dimension_size};
-              }
-            }
-            return GetPowerOf2TileSizesInRange(dim.dimension_size);
-          }));
-  VLOG(1) << absl::StrCat(
-      "TryFindTopKBestTilingsForFusionAsync tiling_space evaluating ",
-      tilings.size(), " tilings.");
-  VLOG(2) << "TilingSpace for " << GetFusionRootName(fusion_adaptor) << ":\n"
-          << *base->tiling_space;
-
   // Tile the fusion symbolically once, to reject candidates whose tiles do not
   // fit in registers before tiling them. If symbolic tiling fails, there are no
   // tiles to check and all candidates are tiled.
@@ -1633,22 +1714,102 @@ tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsWithTilingSpace(
         }));
   }
 
-  if (candidate_futures.empty()) {
+  if (candidate_futures.empty() && !allow_fallback) {
     VLOG(1) << "Found 0 valid tiling candidates.";
     return TopKTiledRunTimeDataOrError(
         absl::InlinedVector<TiledRunTimeData, 4>{});
   }
 
+  auto select_result =
+      [&fusion_adaptor, base = allow_fallback ? std::move(base) : nullptr,
+       allow_fallback, top_k, executor, flops_fn, mlir_context_pool,
+       device_info = &device_info,
+       shape_size](std::vector<std::optional<TiledRunTimeData>> results) mutable
+      -> tsl::Future<TopKTiledRunTimeDataOrError> {
+    // Release the base tiling space, and with it its MLIR context, before the
+    // result becomes available.
+    const std::shared_ptr<const BaseTilingSpace> base_tiling_space =
+        std::move(base);
+    const bool has_valid_tiling = absl::c_any_of(
+        results, [](const auto& result) { return result.has_value(); });
+    if (allow_fallback && !has_valid_tiling) {
+      ABSL_ASSIGN_OR_RETURN(
+          auto fallback_tilings,
+          GetReductionFallbackTilings(fusion_adaptor, base_tiling_space,
+                                      mlir_context_pool, *device_info,
+                                      shape_size, flops_fn));
+      if (!fallback_tilings.empty()) {
+        VLOG(1) << "Found 0 valid tiling candidates, evaluating "
+                << fallback_tilings.size() << " fallback tilings.";
+        return FindTopKBestTilings(fusion_adaptor, base_tiling_space,
+                                   fallback_tilings, /*allow_fallback=*/false,
+                                   top_k, executor, flops_fn, mlir_context_pool,
+                                   *device_info, shape_size);
+      }
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        auto candidates,
+        FilterAndSortCandidates(std::move(results), top_k, fusion_adaptor));
+    return TopKTiledRunTimeDataOrError(std::move(candidates));
+  };
   return tsl::JoinFutures(absl::MakeSpan(candidate_futures))
-      .Map(*executor,
-           [&fusion_adaptor,
-            top_k](std::vector<std::optional<TiledRunTimeData>> results)
-               -> absl::StatusOr<TopKTiledRunTimeDataOrError> {
-             ABSL_ASSIGN_OR_RETURN(auto candidates, FilterAndSortCandidates(
-                                                        std::move(results),
-                                                        top_k, fusion_adaptor));
-             return TopKTiledRunTimeDataOrError(std::move(candidates));
-           });
+      .Map(*executor, std::move(select_result));
+}
+
+tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsWithTilingSpace(
+    const HloFusionAdaptor& fusion_adaptor, int top_k, tsl::Executor* executor,
+    bool allow_reduction_loop_fallback,
+    std::function<int64_t(const HloInstruction*)> flops_fn,
+    mlir::MLIRContext* mlir_context, MlirContextPool* mlir_context_pool,
+    const se::DeviceDescription& device_info,
+    HloCostAnalysis::ShapeSizeFunction shape_size) {
+  CHECK(executor == &tsl::InlineExecutor::Instance() ||
+        mlir_context_pool != nullptr || mlir_context->isMultithreadingEnabled())
+      << "Concurrent tiling evaluation requires either an MlirContextPool or "
+         "an MLIRContext with multithreading enabled.";
+
+  // When a context pool is provided, borrow a context for the base TilingSpace
+  // as well, since this function may be called concurrently with the same
+  // single-threaded `mlir_context`. Candidates clone from the base TilingSpace
+  // asynchronously, so the context stays borrowed until the last candidate, or
+  // the selection of the result, releases `base`.
+  ABSL_ASSIGN_OR_RETURN(PooledOrFallbackMlirContext context,
+                        BorrowMlirContextOr(mlir_context_pool, mlir_context));
+  auto base = std::make_shared<BaseTilingSpace>(
+      BaseTilingSpace{std::move(context), nullptr});
+  ABSL_ASSIGN_OR_RETURN(
+      base->tiling_space,
+      TilingSpace::Create(fusion_adaptor, base->context.get()));
+
+  // `sequential_tile_sizes` has one entry per sequential dimension, and
+  // `SelectReductionTileSizes` only handles reductions over one dimension.
+  // TODO(b/534676634): Support multi-dimension reductions.
+  const bool tile_reduction_dims =
+      ShouldTileReductionDimensions(fusion_adaptor) &&
+      absl::c_all_of(
+          base->tiling_space->dimensions(),
+          [](const TilingSpace::DimensionInfo& dim) {
+            return dim.type != TilingSpace::DimensionSemantics::kSequential ||
+                   (dim.hlo->opcode() == HloOpcode::kReduce &&
+                    dim.hlo->dimensions().size() == 1);
+          });
+  ABSL_ASSIGN_OR_RETURN(
+      auto tilings,
+      base->tiling_space->GetValidTilings(
+          [tile_reduction_dims](const TilingSpace::DimensionInfo& dim) {
+            return SelectTileSizes(dim, tile_reduction_dims);
+          }));
+  VLOG(1) << absl::StrCat(
+      "TryFindTopKBestTilingsForFusionAsync tiling_space evaluating ",
+      tilings.size(), " tilings.");
+  VLOG(2) << "TilingSpace for " << GetFusionRootName(fusion_adaptor) << ":\n"
+          << *base->tiling_space;
+
+  return FindTopKBestTilings(
+      fusion_adaptor, std::move(base), tilings,
+      /*allow_fallback=*/tile_reduction_dims && allow_reduction_loop_fallback,
+      top_k, executor, std::move(flops_fn), mlir_context_pool, device_info,
+      std::move(shape_size));
 }
 
 }  // namespace
@@ -1830,8 +1991,8 @@ absl::flat_hash_map<const HloInstruction*, int64_t> PrecomputeFlopsMap(
 
 tsl::Future<TopKTiledRunTimeDataOrError>
 GpuPerformanceModelWithIndexingAnalysis::TryFindTopKBestTilingsForFusionAsync(
-    const HloFusionAdaptor& fusion_adaptor, int top_k,
-    tsl::Executor* executor) {
+    const HloFusionAdaptor& fusion_adaptor, int top_k, tsl::Executor* executor,
+    bool allow_reduction_loop_fallback) {
   XLA_SCOPED_LOGGING_TIMER(
       "GpuPerformanceModelWithIndexingAnalysis::"
       "TryFindTopKBestTilingsForFusionAsync");
@@ -1866,8 +2027,8 @@ GpuPerformanceModelWithIndexingAnalysis::TryFindTopKBestTilingsForFusionAsync(
   };
 
   return TryFindTopKBestTilingsWithTilingSpace(
-      fusion_adaptor, top_k, executor, flops_fn, mlir_context_,
-      mlir_context_pool_, *device_info_, shape_size_);
+      fusion_adaptor, top_k, executor, allow_reduction_loop_fallback, flops_fn,
+      mlir_context_, mlir_context_pool_, *device_info_, shape_size_);
 }
 
 tsl::Future<TiledRunTimeDataOrError>

@@ -139,14 +139,22 @@ class GpuPerformanceModelWithIndexingAnalysis : public GpuPerformanceModelBase {
   // Returns top_k (possibly fewer if not enough valid tilings are found) block
   // level parameters for the given fusion.
   //
+  // If `allow_reduction_loop_fallback` is set and no tiling is valid, a
+  // reduction of a bitcast or reshape that cannot be tiled in one piece is
+  // tiled with a smaller tile, i.e. emitted as a loop. This has no effect if
+  // the fusion's reduction dimensions may not be tiled. Such a kernel can be
+  // slower than the kernel of another emitter, so do not set this to decide
+  // whether a fusion should be formed.
+  //
   // NOTE: `fusion_adaptor` and `this` are captured; callers must ensure both
   // `fusion_adaptor` and this model instance outlive the returned
   // `tsl::Future`. If executor is nullptr, defaults to
   // tsl::InlineExecutor::Instance().
   [[nodiscard]] tsl::Future<TopKTiledRunTimeDataOrError>
-  TryFindTopKBestTilingsForFusionAsync(const HloFusionAdaptor& fusion_adaptor,
-                                       int top_k,
-                                       tsl::Executor* executor = nullptr);
+  TryFindTopKBestTilingsForFusionAsync(
+      const HloFusionAdaptor& fusion_adaptor, int top_k,
+      tsl::Executor* executor = nullptr,
+      bool allow_reduction_loop_fallback = false);
 
   // Returns an estimate how many FLOPs will be used to produce one element of
   // the output.

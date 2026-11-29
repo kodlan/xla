@@ -1,0 +1,49 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: triton_test_correctness --abs_error_bound=1e-6 --rel_error_bound=1e-6 %s
+
+// The reduced dimension merges [7,7]. Only tiles of one element are contiguous
+// tiles of the bitcast operand, as 7 is not a power of two.
+
+region {
+  p0 = f32[] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT add = f32[] add(p0, p1)
+}
+
+fusion {
+  p = f32[4,7,7,32] parameter(0)
+  bitcast = f32[4,49,32] bitcast(p)
+  c = f32[] constant(0)
+  ROOT reduce = f32[4,32] reduce(bitcast, c), dimensions={1}, to_apply=region
+}
+
+ENTRY main {
+  p = f32[4,7,7,32] parameter(0)
+  ROOT fusion = f32[4,32] fusion(p), kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["1","16"]}],
+          "sequential_tile_sizes":["1"],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}
+
+// CHECK-DAG:  #[[$MAP_0:.+]] = #xla.indexing_map<"(d0) -> (d0 / 7), domain: d0 in [0, 48]">
+// CHECK-DAG:  #[[$MAP_1:.+]] = #xla.indexing_map<"(d0) -> (d0 mod 7), domain: d0 in [0, 48]">
+// CHECK-DAG:  %[[C0:.*]] = arith.constant 0 : index
+// CHECK-DAG:  %[[C49:.*]] = arith.constant 49 : index
+// CHECK-DAG:  %[[INIT:.*]] = arith.constant dense<0.000000e+00> : tensor<1x1x16xf32>
+
+// CHECK: %[[FOR:.*]] = scf.for %[[IV:.*]] = %[[C0]] to %[[C49]] step
+// CHECK-SAME: iter_args(%[[ACC:.*]] = %[[INIT]]) -> (tensor<1x1x16xf32>) {
+// CHECK:   %[[OFFSET_1:.*]] = xla.apply_indexing #[[$MAP_0]](%[[IV]])
+// CHECK:   %[[OFFSET_2:.*]] = xla.apply_indexing #[[$MAP_1]](%[[IV]])
+// CHECK:   %[[EXTRACT:.*]] = xtile.extract %{{.*}}[%{{.*}}, %[[OFFSET_1]], %[[OFFSET_2]], %{{.*}}] [1, 1, 1, 16] [1, 1, 1, 1] : memref<4x7x7x32xf32> -> tensor<1x1x1x16xf32>
+// CHECK:   %[[RESHAPE:.*]] = tt.reshape %[[EXTRACT]] : tensor<1x1x1x16xf32> -> tensor<1x1x16xf32>
+// CHECK:   %[[COMBINE:.*]] = arith.addf %[[ACC]], %[[RESHAPE]] : tensor<1x1x16xf32>
+// CHECK:   scf.yield %[[COMBINE]] : tensor<1x1x16xf32>
+// CHECK: }
+// CHECK: "tt.reduce"(%[[FOR]]) <{axis = 1 : i32}>

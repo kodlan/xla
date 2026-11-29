@@ -75,13 +75,17 @@ namespace {
 
 namespace dot_model = ::xla::gpu::gpu_dot_fusion_cost_model;
 
+using ::testing::AllOf;
 using ::testing::AnyOf;
 using ::testing::Contains;
 using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::Field;
+using ::testing::Gt;
 using ::testing::IsEmpty;
+using ::testing::Lt;
 using ::testing::Not;
+using ::testing::UnorderedElementsAre;
 using ::xla::xtile::BlockLevelParameters;
 
 class GpuIndexingPerformanceModelTest : public HloHardwareIndependentTestBase {
@@ -3053,6 +3057,189 @@ ENTRY main {
   EXPECT_THAT(multiple, Contains(seq_tiles_are(ElementsAre(128, 16, 128))));
   EXPECT_THAT(multiple, Contains(seq_tiles_are(ElementsAre(128, 256, 8))));
   EXPECT_THAT(multiple, Contains(seq_tiles_are(IsEmpty())));
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       TryFindTopKBestTilings_TilesReductionThatCannotBeTiledInOnePiece) {
+  auto get_top_k_for_hlo = [&](absl::string_view hlo,
+                               bool tile_reduction_dims = true,
+                               tsl::Executor* executor = nullptr,
+                               bool allow_reduction_loop_fallback = true) {
+    auto module = ParseAndReturnVerifiedModule(hlo);
+    CHECK_OK(module);
+    module.value()
+        ->mutable_config()
+        .mutable_debug_options()
+        .set_xla_gpu_experimental_enable_reduction_dimension_tiling(
+            tile_reduction_dims);
+    auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+        module.value()->entry_computation()->root_instruction());
+    auto result =
+        indexing_cost_model_
+            .TryFindTopKBestTilingsForFusionAsync(*fusion_adaptor,
+                                                  /*top_k=*/1000, executor,
+                                                  allow_reduction_loop_fallback)
+            .Await();
+    CHECK_OK(result);
+    return std::get<absl::InlinedVector<TiledRunTimeData, 4>>(*result);
+  };
+  // Reduces dimension `reduce_dim` of an `operand_shape` parameter that is
+  // bitcast to `reduced_shape`.
+  auto get_top_k =
+      [&](absl::string_view operand_shape, absl::string_view reduced_shape,
+          absl::string_view output_shape, int64_t reduce_dim,
+          absl::string_view type = "f32", absl::string_view reducer = "add",
+          bool tile_reduction_dims = true, tsl::Executor* executor = nullptr,
+          bool allow_reduction_loop_fallback = true) {
+        return get_top_k_for_hlo(
+            absl::Substitute(R"(
+HloModule m
+reducer {
+  p0 = $4[] parameter(0)
+  p1 = $4[] parameter(1)
+  ROOT r = $4[] $5(p0, p1)
+}
+fused {
+  p0 = $4[$0] parameter(0)
+  bitcast = $4[$1] bitcast(p0)
+  c0 = $4[] constant(0)
+  ROOT reduce = $4[$2] reduce(bitcast, c0), dimensions={$3}, to_apply=reducer
+}
+ENTRY main {
+  p0 = $4[$0] parameter(0)
+  ROOT fusion = $4[$2] fusion(p0), kind=kCustom, calls=fused
+})",
+                             operand_shape, reduced_shape, output_shape,
+                             reduce_dim, type, reducer),
+            tile_reduction_dims, executor, allow_reduction_loop_fallback);
+      };
+  auto seq_tiles_are = [](auto matcher) {
+    return Field(&TiledRunTimeData::block_level_parameters,
+                 Field(&BlockLevelParameters::sequential_tile_sizes, matcher));
+  };
+  auto all_seq_tiles_are = [&](auto matcher) {
+    return AllOf(Not(IsEmpty()), Each(seq_tiles_are(matcher)));
+  };
+
+  // The reduction dimension merges [24,3,2,64]. Its tile, padded to 16384, is
+  // not a contiguous tile of the bitcast operand, as 3 is not a power of two.
+  // The largest tile that is contiguous has 2 * 64 elements.
+  EXPECT_THAT(get_top_k("24,3,2,64", "9216", "", /*reduce_dim=*/0),
+              all_seq_tiles_are(ElementsAre(128)));
+  EXPECT_THAT(get_top_k("5,5", "25", "", /*reduce_dim=*/0),
+              all_seq_tiles_are(ElementsAre(1)));
+  EXPECT_THAT(get_top_k("16,24,3", "16,72", "16", /*reduce_dim=*/1),
+              all_seq_tiles_are(ElementsAre(1)));
+  EXPECT_THAT(get_top_k("8,7,7,64", "8,49,64", "8,64", /*reduce_dim=*/1),
+              all_seq_tiles_are(ElementsAre(1)));
+  EXPECT_THAT(get_top_k("32,24,3,2,64", "32,9216", "32", /*reduce_dim=*/1),
+              all_seq_tiles_are(ElementsAre(128)));
+  // The tile also has to fit in registers: 65536 is contiguous but too large.
+  EXPECT_THAT(get_top_k("3,3,65536", "589824", "", /*reduce_dim=*/0),
+              all_seq_tiles_are(ElementsAre(AllOf(Gt(1), Lt(65536)))));
+
+  // The reduction loop has at most 128 iterations. Only tiles of one element
+  // are contiguous here, which gives 126 iterations for [18,7] and 130 for
+  // [26,5].
+  EXPECT_THAT(get_top_k("18,7", "126", "", /*reduce_dim=*/0),
+              all_seq_tiles_are(ElementsAre(1)));
+  EXPECT_THAT(get_top_k("26,5", "130", "", /*reduce_dim=*/0), IsEmpty());
+
+  // If only the outermost merged dimension is not a power of two, the padding
+  // is at the end of the tile and the reduction stays untiled.
+  EXPECT_THAT(get_top_k("3,64", "192", "", /*reduce_dim=*/0),
+              all_seq_tiles_are(IsEmpty()));
+  EXPECT_THAT(get_top_k("24,64", "1536", "", /*reduce_dim=*/0),
+              all_seq_tiles_are(IsEmpty()));
+
+  // Sub-32-bit float reductions are only tiled for exact reducers.
+  EXPECT_THAT(
+      get_top_k("24,3,2,64", "9216", "", /*reduce_dim=*/0, "bf16", "add"),
+      IsEmpty());
+  EXPECT_THAT(
+      get_top_k("24,3,2,64", "9216", "", /*reduce_dim=*/0, "bf16", "maximum"),
+      all_seq_tiles_are(ElementsAre(128)));
+
+  // Reductions are not tiled when reduction tiling is disabled, or when the
+  // caller does not ask for reduction loops.
+  EXPECT_THAT(get_top_k("24,3,2,64", "9216", "", /*reduce_dim=*/0, "f32", "add",
+                        /*tile_reduction_dims=*/false),
+              IsEmpty());
+  EXPECT_THAT(get_top_k("24,3,2,64", "9216", "", /*reduce_dim=*/0, "f32", "add",
+                        /*tile_reduction_dims=*/true, /*executor=*/nullptr,
+                        /*allow_reduction_loop_fallback=*/false),
+              IsEmpty());
+
+  // Only the reductions that cannot be tiled in one piece get a smaller tile.
+  EXPECT_THAT(get_top_k_for_hlo(R"(
+HloModule m
+add {
+  p0 = f32[] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT add = f32[] add(p0, p1)
+}
+fused {
+  p0 = f32[64,128] parameter(0)
+  p1 = f32[64,7,7] parameter(1)
+  p2 = f32[64,5,5] parameter(2)
+  bitcast = f32[64,49] bitcast(p1)
+  reshape = f32[64,25] reshape(p2)
+  c0 = f32[] constant(0)
+  r0 = f32[64] reduce(p0, c0), dimensions={1}, to_apply=add
+  r1 = f32[64] reduce(bitcast, c0), dimensions={1}, to_apply=add
+  r2 = f32[64] reduce(reshape, c0), dimensions={1}, to_apply=add
+  sum = f32[64] add(r0, r1)
+  ROOT root = f32[64] add(sum, r2)
+}
+ENTRY main {
+  p0 = f32[64,128] parameter(0)
+  p1 = f32[64,7,7] parameter(1)
+  p2 = f32[64,5,5] parameter(2)
+  ROOT fusion = f32[64] fusion(p0, p1, p2), kind=kCustom, calls=fused
+})"),
+              all_seq_tiles_are(UnorderedElementsAre(128, 1, 1)));
+
+  // Only reductions of a reshape are handled. A reduction along a concatenated
+  // dimension also has no valid untiled tiling, and still has none.
+  EXPECT_THAT(get_top_k_for_hlo(R"(
+HloModule m
+add {
+  p0 = f32[] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT add = f32[] add(p0, p1)
+}
+fused {
+  p0 = f32[8,256,128] parameter(0)
+  p1 = f32[8,256,128] parameter(1)
+  concat = f32[8,256,256] concatenate(p0, p1), dimensions={2}
+  c0 = f32[] constant(0)
+  ROOT reduce = f32[8,256] reduce(concat, c0), dimensions={2}, to_apply=add
+}
+ENTRY main {
+  p0 = f32[8,256,128] parameter(0)
+  p1 = f32[8,256,128] parameter(1)
+  ROOT fusion = f32[8,256] fusion(p0, p1), kind=kCustom, calls=fused
+})"),
+              IsEmpty());
+
+  // A reduction that can be tiled in one piece but does not fit in registers
+  // stays untiled, and has no valid tiling.
+  EXPECT_THAT(get_top_k("16,65536", "16,65536", "16", /*reduce_dim=*/1),
+              IsEmpty());
+
+  // The search finds the same tilings on a thread pool, also when all
+  // candidates of the first pass are pre-filtered, and has returned its MLIR
+  // contexts when the result is available.
+  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "test", 8);
+  EXPECT_THAT(get_top_k("24,3,2,64", "9216", "", /*reduce_dim=*/0, "f32", "add",
+                        /*tile_reduction_dims=*/true, thread_pool.AsExecutor()),
+              all_seq_tiles_are(ElementsAre(128)));
+  EXPECT_THAT(
+      get_top_k("3,3,65536", "589824", "", /*reduce_dim=*/0, "f32", "add",
+                /*tile_reduction_dims=*/true, thread_pool.AsExecutor()),
+      all_seq_tiles_are(ElementsAre(AllOf(Gt(1), Lt(65536)))));
+  EXPECT_EQ(mlir_context_pool_.num_available(),
+            mlir_context_pool_.num_created());
 }
 
 TEST_F(GpuIndexingPerformanceModelTest,
