@@ -56,6 +56,17 @@ Vec2d xla_log1p_v2f64(Vec2d x) asm("xla.log1p.v2f64");
 Vec4d xla_log1p_v4f64(Vec4d x) asm("xla.log1p.v4f64");
 Vec8d xla_log1p_v8f64(Vec8d x) asm("xla.log1p.v8f64");
 
+float xla_tanh_f32(float x) asm("xla.tanh.f32");
+Vec2f xla_tanh_v2f32(Vec2f x) asm("xla.tanh.v2f32");
+Vec4f xla_tanh_v4f32(Vec4f x) asm("xla.tanh.v4f32");
+Vec8f xla_tanh_v8f32(Vec8f x) asm("xla.tanh.v8f32");
+Vec16f xla_tanh_v16f32(Vec16f x) asm("xla.tanh.v16f32");
+
+double xla_tanh_f64(double x) asm("xla.tanh.f64");
+Vec2d xla_tanh_v2f64(Vec2d x) asm("xla.tanh.v2f64");
+Vec4d xla_tanh_v4f64(Vec4d x) asm("xla.tanh.v4f64");
+Vec8d xla_tanh_v8f64(Vec8d x) asm("xla.tanh.v8f64");
+
 }  // namespace xla::codegen
 
 #endif  // defined(__has_attribute) && __has_attribute(ext_vector_type) &&
