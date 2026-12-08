@@ -358,6 +358,13 @@ TEST(IntrinsicLibTest, WideExpDefinitionsMatchScalar) {
   ExpectWideDefinitionsMatchScalar("exp");
 }
 
+TEST(IntrinsicLibTest, WideTanhDefinitionsMatchScalar) {
+  if (!AreCppGenIntrinsicsAvailable()) {
+    GTEST_SKIP();
+  }
+  ExpectWideDefinitionsMatchScalar("tanh");
+}
+
 TEST(IntrinsicLibTest, SinAndCosVectorizations) {
   auto descs_with_prefix = [](absl::string_view features,
                               absl::string_view prefix) {

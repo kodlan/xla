@@ -136,6 +136,73 @@ TEST(YnnpackUnaryTest, ExpF64IsWithinOneUlp) {
   }
 }
 
+// The float32 result rounded from the double-precision libm result.
+float RefTanhF32(float x) {
+  return static_cast<float>(std::tanh(static_cast<double>(x)));
+}
+
+TEST(YnnpackUnaryTest, TanhF32SpecialValues) {
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  EXPECT_EQ(xla_tanh_f32(0.0f), 0.0f);
+  EXPECT_FALSE(std::signbit(xla_tanh_f32(0.0f)));
+  EXPECT_TRUE(std::signbit(xla_tanh_f32(-0.0f)));
+  EXPECT_EQ(xla_tanh_f32(kInf), 1.0f);
+  EXPECT_EQ(xla_tanh_f32(-kInf), -1.0f);
+  EXPECT_TRUE(
+      std::isnan(xla_tanh_f32(std::numeric_limits<float>::quiet_NaN())));
+  // tanh(x) rounds to 1 from 0x1.205968p+3 on.
+  EXPECT_EQ(xla_tanh_f32(9.0f), 0x1.fffffep-1f);
+  EXPECT_EQ(xla_tanh_f32(0x1.205968p+3f), 1.0f);
+  EXPECT_EQ(xla_tanh_f32(-0x1.205968p+3f), -1.0f);
+  EXPECT_EQ(xla_tanh_f32(std::numeric_limits<float>::max()), 1.0f);
+}
+
+TEST(YnnpackUnaryTest, TanhF32IsWithinOneUlp) {
+  const uint32_t min_bits =
+      absl::bit_cast<uint32_t>(std::numeric_limits<float>::min());
+  const uint32_t max_bits =
+      absl::bit_cast<uint32_t>(std::numeric_limits<float>::max());
+  // Prime stride (~21k inputs across all binades).
+  constexpr uint32_t kStep = 99991;
+  for (uint32_t bits = min_bits; bits <= max_bits; bits += kStep) {
+    float x = absl::bit_cast<float>(bits);
+    EXPECT_THAT(xla_tanh_f32(x), NearUlps<float>(RefTanhF32(x), 1))
+        << "x = " << x;
+    EXPECT_EQ(xla_tanh_f32(-x), -xla_tanh_f32(x)) << "x = " << x;
+  }
+}
+
+TEST(YnnpackUnaryTest, TanhF64SpecialValues) {
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  EXPECT_EQ(xla_tanh_f64(0.0), 0.0);
+  EXPECT_FALSE(std::signbit(xla_tanh_f64(0.0)));
+  EXPECT_TRUE(std::signbit(xla_tanh_f64(-0.0)));
+  EXPECT_EQ(xla_tanh_f64(kInf), 1.0);
+  EXPECT_EQ(xla_tanh_f64(-kInf), -1.0);
+  EXPECT_TRUE(
+      std::isnan(xla_tanh_f64(std::numeric_limits<double>::quiet_NaN())));
+  // tanh(x) rounds to 1 from the second of these two on.
+  EXPECT_EQ(xla_tanh_f64(0x1.30fc1931f09c9p+4), 0x1.fffffffffffffp-1);
+  EXPECT_EQ(xla_tanh_f64(0x1.30fc1931f09cap+4), 1.0);
+  EXPECT_EQ(xla_tanh_f64(-0x1.30fc1931f09cap+4), -1.0);
+  EXPECT_EQ(xla_tanh_f64(std::numeric_limits<double>::max()), 1.0);
+}
+
+TEST(YnnpackUnaryTest, TanhF64IsWithinFourUlps) {
+  const uint64_t min_bits =
+      absl::bit_cast<uint64_t>(std::numeric_limits<double>::min());
+  const uint64_t max_bits =
+      absl::bit_cast<uint64_t>(std::numeric_limits<double>::max());
+  // Prime stride (~23k inputs across all binades).
+  constexpr uint64_t kStep = 400'000'000'000'037ULL;
+  for (uint64_t bits = min_bits; bits <= max_bits; bits += kStep) {
+    double x = absl::bit_cast<double>(bits);
+    EXPECT_THAT(xla_tanh_f64(x), NearUlps<double>(std::tanh(x), 4))
+        << "x = " << x;
+    EXPECT_EQ(xla_tanh_f64(-x), -xla_tanh_f64(x)) << "x = " << x;
+  }
+}
+
 #endif  // defined(__has_attribute) && __has_attribute(ext_vector_type) &&
         // defined(__has_builtin) && __has_builtin(__builtin_vectorelements)
 

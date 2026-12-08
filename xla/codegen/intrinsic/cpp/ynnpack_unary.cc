@@ -43,6 +43,11 @@ inline VecType VectorLog1p(VecType x) {
   return ynn::simd::copysign(ynn::simd::log1p(v), v).v_;
 }
 
+template <typename T, size_t N, typename VecType>
+inline VecType VectorTanh(VecType x) {
+  return ynn::simd::tanh(ynn::simd::vec<T, N>(x)).v_;
+}
+
 }  // namespace
 
 float xla_exp_f32(float x) {
@@ -85,6 +90,21 @@ double xla_log1p_f64(double x) {
 Vec2d xla_log1p_v2f64(Vec2d x) { return VectorLog1p<double, 2>(x); }
 Vec4d xla_log1p_v4f64(Vec4d x) { return VectorLog1p<double, 4>(x); }
 Vec8d xla_log1p_v8f64(Vec8d x) { return VectorLog1p<double, 8>(x); }
+
+float xla_tanh_f32(float x) {
+  return VectorTanh<float, 4>(Vec4f{x, 0.0f, 0.0f, 0.0f})[0];
+}
+Vec2f xla_tanh_v2f32(Vec2f x) { return VectorTanh<float, 2>(x); }
+Vec4f xla_tanh_v4f32(Vec4f x) { return VectorTanh<float, 4>(x); }
+Vec8f xla_tanh_v8f32(Vec8f x) { return VectorTanh<float, 8>(x); }
+Vec16f xla_tanh_v16f32(Vec16f x) { return VectorTanh<float, 16>(x); }
+
+double xla_tanh_f64(double x) {
+  return VectorTanh<double, 2>(Vec2d{x, 0.0})[0];
+}
+Vec2d xla_tanh_v2f64(Vec2d x) { return VectorTanh<double, 2>(x); }
+Vec4d xla_tanh_v4f64(Vec4d x) { return VectorTanh<double, 4>(x); }
+Vec8d xla_tanh_v8f64(Vec8d x) { return VectorTanh<double, 8>(x); }
 
 }  // namespace xla::codegen
 #endif  // defined(__has_attribute) && __has_attribute(ext_vector_type) &&

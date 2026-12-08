@@ -191,27 +191,32 @@ IntrinsicTestSpec CpuUnaryIntrinsicTestCases[] = {
         HloOpcode::kRsqrt, F32, true, kTriple_x86_64, "+avx512f",
         R"(CHECK: fmul contract <16 x float>{{.*}} splat (float -5.000000e-01)"},
 
-    // F16 tanh is implemented via upcast to F32; should have the same
-    // vectorized IR.
-    IntrinsicTestSpec{
-        HloOpcode::kTanh, F16, true, kTriple_x86_64, "",
-        R"(CHECK: fcmp {{(fast |contract )?(uge|olt)}} <8 x float> %{{[^,]+}}, splat (float
-        0xC01FFEC880000000)"},
+    // tanh is inlined from the YNNPACK bitcode kernel. F16 tanh is implemented
+    // via upcast to F32 and has the same vectorized IR.
+    // The F32 kernel computes in F64 and rounds once.
+    IntrinsicTestSpec{HloOpcode::kTanh, F16, true, kTriple_x86_64, "",
+                      R"(
+                      CHECK: fpext <8 x half> %{{[^ ]+}} to <8 x double>
+                      CHECK: fdiv <8 x double>
+    )"},
 
-    IntrinsicTestSpec{
-        HloOpcode::kTanh, F32, true, kTriple_x86_64, "",
-        R"(CHECK: fcmp {{(fast |contract )?(uge|olt)}} <4 x float> %{{[^,]+}}, splat (float
-        0xC01FFEC880000000)"},
+    IntrinsicTestSpec{HloOpcode::kTanh, F32, true, kTriple_x86_64, "",
+                      R"(
+                      CHECK: fpext <4 x float> %{{[^ ]+}} to <4 x double>
+                      CHECK: fdiv <4 x double>
+    )"},
 
-    IntrinsicTestSpec{
-        HloOpcode::kTanh, F32, true, kTriple_x86_64, "+avx",
-        R"(CHECK: fcmp {{(fast |contract )?(uge|olt)}} <8 x float> %{{[^,]+}}, splat (float
-        0xC01FFEC880000000)"},
+    IntrinsicTestSpec{HloOpcode::kTanh, F32, true, kTriple_x86_64, "+avx",
+                      R"(
+                      CHECK: fpext <8 x float> %{{[^ ]+}} to <8 x double>
+                      CHECK: fdiv <8 x double>
+    )"},
 
-    IntrinsicTestSpec{
-        HloOpcode::kTanh, F32, true, kTriple_android_arm, "",
-        R"(CHECK: fcmp {{(fast |contract )?(uge|olt)}} <4 x float> %{{[^,]+}}, splat (float
-        0xC01FFEC880000000)"},
+    IntrinsicTestSpec{HloOpcode::kTanh, F32, true, kTriple_android_arm, "",
+                      R"(
+                      CHECK: fpext <4 x float> %{{[^ ]+}} to <4 x double>
+                      CHECK: fdiv <4 x double>
+    )"},
 
     IntrinsicTestSpec{
         HloOpcode::kLog, F32, true, kTriple_x86_64, "",
