@@ -928,5 +928,65 @@ TEST_F(YnnExpFlushToZeroTest, ExpNearSmallestNormal) {
   RunExpNearSmallestNormalTest<double>("f64");
 }
 
+class YnnTanhTest : public HloInterpreterReferenceMixin<HloTestBase> {
+ protected:
+  // Runs tanh in a `__ynn_fusion` on -0, +0, `kSteps` increasing inputs in
+  // [lo, hi] (a range in which tanh(x) reaches 1), the largest finite value
+  // and infinity.
+  template <typename T>
+  void RunSignOfZeroAndSaturationTest(absl::string_view dtype, T lo, T hi) {
+    constexpr size_t kSteps = 4096;
+    std::vector<T> inputs = {T{-0.0}, T{0.0}};
+    for (size_t i = 0; i < kSteps; ++i) {
+      inputs.push_back(lo + (hi - lo) * static_cast<T>(i) / (kSteps - 1));
+    }
+    inputs.push_back(std::numeric_limits<T>::max());
+    inputs.push_back(std::numeric_limits<T>::infinity());
+
+    constexpr absl::string_view kHlo = R"(
+      HloModule tanh_sign_of_zero_and_saturation
+
+      ynn_fusion {
+        %input = $dtype[$n] parameter(0)
+        ROOT %output = $dtype[$n] tanh(%input)
+      }
+
+      ENTRY entry {
+        %p0 = $dtype[$n] parameter(0)
+        ROOT %fusion = $dtype[$n] fusion(%p0), kind=kCustom,
+          calls=ynn_fusion,
+          backend_config={"fusion_config": {kind: "__ynn_fusion"}}
+      })";
+
+    std::string hlo_text = absl::StrReplaceAll(
+        kHlo, {{"$dtype", dtype}, {"$n", absl::StrCat(inputs.size())}});
+    Literal p0 = LiteralUtil::CreateR1<T>(inputs);
+    TF_ASSERT_OK_AND_ASSIGN(auto module,
+                            ParseAndReturnVerifiedModule(hlo_text));
+    TF_ASSERT_OK_AND_ASSIGN(Literal result, Execute(std::move(module), {&p0},
+                                                    /*run_hlo_passes=*/false));
+    absl::Span<const T> y = result.data<T>();
+    ASSERT_EQ(y.size(), inputs.size());
+
+    // A comparison with the reference cannot see the sign of zero: -0 == +0.
+    EXPECT_EQ(y[0], T{0.0});
+    EXPECT_TRUE(std::signbit(y[0]));
+    EXPECT_EQ(y[1], T{0.0});
+    EXPECT_FALSE(std::signbit(y[1]));
+    // A tolerance of a few ULPs cannot see a step down by one or two ULPs.
+    for (size_t i = 3; i < 2 + kSteps; ++i) {
+      EXPECT_GE(y[i], y[i - 1]) << "x = " << inputs[i];
+    }
+    EXPECT_EQ(y[2 + kSteps - 1], T{1.0});
+    EXPECT_EQ(y[2 + kSteps], T{1.0});
+    EXPECT_EQ(y[2 + kSteps + 1], T{1.0});
+  }
+};
+
+TEST_F(YnnTanhTest, SignOfZeroAndSaturation) {
+  RunSignOfZeroAndSaturationTest<float>("f32", 8.0f, 9.5f);
+  RunSignOfZeroAndSaturationTest<double>("f64", 18.0, 19.5);
+}
+
 }  // namespace
 }  // namespace xla::cpu
