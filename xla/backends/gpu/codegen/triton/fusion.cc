@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
@@ -146,6 +147,21 @@ absl::StatusOr<TritonFusion::EmitThunk> EmitCollectiveFusion(
   };
   return make_thunk;
 }
+
+// The number of tiles is not defined for a tile size that is not positive.
+absl::Status ValidateOutputTileSizes(
+    const BlockLevelParameters& block_level_parameters) {
+  for (const std::vector<int64_t>& tile_sizes :
+       block_level_parameters.output_tile_sizes) {
+    if (absl::c_any_of(tile_sizes,
+                       [](int64_t tile_size) { return tile_size <= 0; })) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Output tile sizes must be positive, but got: (",
+                       absl::StrJoin(tile_sizes, ", "), ")"));
+    }
+  }
+  return absl::OkStatus();
+}
 }  // namespace
 
 // Since we are creating the kernel and splicing the impl_fn into it, we
@@ -186,6 +202,8 @@ xla::Future<TritonWrapperResult> TritonFusion::GenerateTritonKernelAndWrapper(
   BlockLevelParameters block_level_parameters =
       BlockLevelParameters::FromBlockLevelFusionConfig(
           analysis_.fusion_backend_config().block_level_fusion_config());
+  ABSL_RETURN_IF_ERROR(ValidateOutputTileSizes(block_level_parameters))
+      << "in fusion " << fusion.name();
   ABSL_ASSIGN_OR_RETURN(
       TritonKernelSource kernel_source,
       CreateTritonModule(impl_fn_name, fusion, device_info,
@@ -444,6 +462,9 @@ std::optional<TritonFusion::LaunchConfig> TritonFusion::GetLaunchConfig(
   BlockLevelParameters block_level_parameters =
       BlockLevelParameters::FromBlockLevelFusionConfig(
           analysis->fusion_backend_config().block_level_fusion_config());
+  if (!ValidateOutputTileSizes(block_level_parameters).ok()) {
+    return std::nullopt;
+  }
 
   CHECK_EQ(analysis->fusion_root_count(),
            block_level_parameters.output_tile_sizes.size());

@@ -21,7 +21,9 @@ limitations under the License.
 #include <optional>
 #include <string>
 
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "llvm/Support/raw_ostream.h"
@@ -1631,6 +1633,61 @@ ENTRY main {
   EXPECT_TRUE(mlir_check) << mlir_str;
 
   EXPECT_TRUE(RunAndCompareNoHloPasses(kHlo, ErrorSpec{1e-5, 1e-5}));
+}
+
+TEST_F(ThreadBlockSpecializedFusionTest,
+       NestedTritonWithNonPositiveOutputTileSizeFailsToEmit) {
+  for (const char* tile_size : {"0", "-4"}) {
+    SCOPED_TRACE(tile_size);
+    const std::string hlo = R"hlo(
+HloModule m
+
+nested_triton {
+  p0 = f32[128,64]{1,0} parameter(0)
+  ROOT abs = f32[128,64]{1,0} abs(p0)
+}
+
+nested_loop {
+  p0 = f32[2048]{0} parameter(0)
+  ROOT exp = f32[2048]{0} exponential(p0)
+}
+
+horizontal_comp {
+  p0 = f32[128,64]{1,0} parameter(0)
+  p1 = f32[2048]{0} parameter(1)
+  f0 = f32[128,64]{1,0} fusion(p0), kind=kCustom, calls=nested_triton,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton",
+      "block_level_fusion_config":{"output_tiles":[{"sizes":["16",")hlo" +
+                            std::string(tile_size) + R"hlo("]}],
+                                   "num_warps":"4",
+                                   "num_ctas":"1",
+                                   "num_stages":"1"}}}
+  f1 = f32[2048]{0} fusion(p1), kind=kLoop, calls=nested_loop
+  ROOT t = (f32[128,64]{1,0}, f32[2048]{0}) tuple(f0, f1)
+}
+
+ENTRY main {
+  p0 = f32[128,64]{1,0} parameter(0)
+  p1 = f32[2048]{0} parameter(1)
+  ROOT fusion = (f32[128,64]{1,0}, f32[2048]{0}) fusion(p0, p1), kind=kCustom,
+    calls=horizontal_comp,
+    backend_config={"fusion_backend_config":{"kind":"__thread_block_specialized"}}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(hlo));
+    const auto* fusion = Cast<HloFusionInstruction>(
+        module->entry_computation()->root_instruction());
+    HloFusionAnalysis analysis =
+        HloFusionAnalysis::Create(*fusion, device_info_);
+
+    ThreadBlockSpecializedFusion fusion_emitter(analysis);
+    EXPECT_THAT(fusion_emitter.CreateAndLowerMLIRModule(
+                    *mlir_context_, *fusion, "fusion",
+                    /*buffer_assignment=*/nullptr),
+                absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  }
 }
 
 TEST_F(ThreadBlockSpecializedFusionTest, TritonPlusLoop) {

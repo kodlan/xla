@@ -54,7 +54,7 @@ class TritonFusion : public FusionInterface {
       KernelReuseCache::Kernel)>;
 
   // Returns the launch config for Triton fusions that have a block level fusion
-  // config.
+  // config with positive output tile sizes.
   // Not supported for MatMul fusions yet.
   //
   // If `thread_dims_override` is provided, it is used instead of the thread

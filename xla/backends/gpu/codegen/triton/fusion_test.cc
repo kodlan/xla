@@ -322,6 +322,63 @@ ENTRY entry_computation {
               absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+TEST_F(TritonFusionTest,
+       TritonFusionWithNonPositiveOutputTileSize_LaunchConfigIsNullopt) {
+  for (const char* output_tiles :
+       {R"([{"sizes":["0","127"]},{"sizes":["4","127"]}])",
+        R"([{"sizes":["4","127"]},{"sizes":["4","0"]}])",
+        R"([{"sizes":["4","127"]},{"sizes":["-4","127"]}])"}) {
+    SCOPED_TRACE(output_tiles);
+    const std::string hlo = R"(
+triton_computation {
+  param_0 = f32[125,127] parameter(0)
+  abs = f32[125,127] abs(param_0)
+  neg = f32[125,127] negate(param_0)
+  ROOT tuple = (f32[125,127], f32[125,127]) tuple(abs, neg)
+}
+
+ENTRY entry_computation {
+  param_0 = f32[125,127] parameter(0)
+  ROOT fusion = (f32[125,127], f32[125,127]) fusion(param_0), kind=kCustom,
+    calls=triton_computation,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton",
+      "block_level_fusion_config":{"output_tiles":)" +
+                            std::string(output_tiles) + R"(,
+                                   "num_warps":"4"}}}
+})";
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+
+    stream_executor::DeviceDescription device_info =
+        TestGpuDeviceInfo::RTXA6000DeviceInfo();
+
+    auto* root = module->entry_computation()->root_instruction();
+    HloFusionAnalysis analysis = HloFusionAnalysis::Create(*root, device_info);
+
+    MlirContextPool mlir_context_pool([]() { return CreateMlirContext(); });
+    ASSERT_OK_AND_ASSIGN(BorrowedMlirContext borrowed_context,
+                         mlir_context_pool.GetOrCreate());
+
+    std::unique_ptr<FusionInterface> emitter =
+        GetFusionEmitter(PreBufferAssignmentFusionInfo{analysis});
+    auto triton_fusion_emitter = dynamic_cast<TritonFusion*>(emitter.get());
+    ASSERT_NE(triton_fusion_emitter, nullptr);
+    EXPECT_EQ(TritonFusion::GetLaunchConfig(&analysis), std::nullopt);
+
+    // The emitter must fail as well: it needs the launch config afterwards.
+    llvm::Triple triple(nvptx::TargetTriple());
+    std::string data_layout = nvptx::DataLayout();
+    EXPECT_THAT(triton_fusion_emitter
+                    ->GenerateTritonKernelAndWrapper(
+                        *::xla::Cast<HloFusionInstruction>(root), "random_name",
+                        device_info, triple, data_layout,
+                        std::move(borrowed_context), nullptr)
+                    .Await(),
+                absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                       HasSubstr("must be positive")));
+  }
+}
+
 TEST_F(
     TritonFusionTest,
     TritonFusionWithBlockLevelFusionConfig_LaunchConfigOverrideWorksCorrectly) {
