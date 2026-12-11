@@ -26,6 +26,9 @@ namespace xla::codegen {
 Vec4f xla_exp_v4f32(Vec4f x) asm("xla.exp.v4f32");
 Vec2d xla_exp_v2f64(Vec2d x) asm("xla.exp.v2f64");
 
+Vec4f xla_erf_v4f32(Vec4f x) asm("xla.erf.v4f32");
+Vec2d xla_erf_v2f64(Vec2d x) asm("xla.erf.v2f64");
+
 Vec4f xla_log_v4f32(Vec4f x) asm("xla.log.v4f32");
 Vec2d xla_log_v2f64(Vec2d x) asm("xla.log.v2f64");
 
