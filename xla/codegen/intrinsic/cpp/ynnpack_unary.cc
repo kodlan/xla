@@ -28,6 +28,11 @@ namespace xla::codegen {
 namespace {
 
 template <typename T, size_t N, typename VecType>
+inline VecType VectorErf(VecType x) {
+  return ynn::simd::erf(ynn::simd::vec<T, N>(x)).v_;
+}
+
+template <typename T, size_t N, typename VecType>
 inline VecType VectorExp(VecType x) {
   return ynn::simd::exp(ynn::simd::vec<T, N>(x)).v_;
 }
@@ -44,6 +49,8 @@ inline VecType VectorLog1p(VecType x) {
 }
 
 }  // namespace
+
+Vec4f xla_erf_v4f32(Vec4f x) { return VectorErf<float, 4>(x); }
 
 Vec4f xla_exp_v4f32(Vec4f x) { return VectorExp<float, 4>(x); }
 Vec2d xla_exp_v2f64(Vec2d x) { return VectorExp<double, 2>(x); }

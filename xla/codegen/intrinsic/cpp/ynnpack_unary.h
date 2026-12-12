@@ -23,6 +23,10 @@ limitations under the License.
 
 namespace xla::codegen {
 
+// F64 erf is not here: it stays on libm until YNNPACK's F64 kernel is as
+// accurate.
+Vec4f xla_erf_v4f32(Vec4f x) asm("xla.erf.v4f32");
+
 Vec4f xla_exp_v4f32(Vec4f x) asm("xla.exp.v4f32");
 Vec2d xla_exp_v2f64(Vec2d x) asm("xla.exp.v2f64");
 

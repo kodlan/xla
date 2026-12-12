@@ -585,7 +585,7 @@ TEST(IrCompilerTest, DoesNotContractCppGenIntrinsics) {
     GTEST_SKIP() << "CppGen intrinsics are not available.";
   }
   constexpr absl::string_view kIr = R"(
-    declare <4 x float> @xla.erf.v4f32(<4 x float>)
+    declare <4 x float> @xla.tanh.v4f32(<4 x float>)
     declare <4 x float> @xla.log.v4f32(<4 x float>)
 
     define <4 x float> @caller_fp(<4 x float> %a, <4 x float> %b, <4 x float> %c) {
@@ -595,7 +595,7 @@ TEST(IrCompilerTest, DoesNotContractCppGenIntrinsics) {
     }
 
     define <4 x float> @handwritten_intrinsic(<4 x float> %x) {
-      %r = call <4 x float> @xla.erf.v4f32(<4 x float> %x)
+      %r = call <4 x float> @xla.tanh.v4f32(<4 x float> %x)
       ret <4 x float> %r
     }
 

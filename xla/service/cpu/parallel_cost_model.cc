@@ -794,15 +794,12 @@ class DefaultCostModel final : public ParallelCostModel {
         return TanhCycles(ty);
 
       case HloOpcode::kErf:
-        if (fty == F32) {
-          // ExpandFloatOpsPass rewrites F32 erf to a vectorized rational
-          // polynomial regardless of target features.
-          return 16.0 / static_cast<double>(VectorLanes(F32)) +
-                 SubF32ConvertOverhead(ty);
-        }
-        return IntrinsicCycles("xla.erf", F64,
-                               {/*f32_vec=*/16.0, /*f64_vec=*/40.0,
-                                /*f32_libm=*/35.0, /*f64_libm=*/50.0});
+        // F32 erf is YNNPACK's kernel (three polynomials and an exp); F64 erf
+        // has no intrinsic and calls libm.
+        return IntrinsicCycles("xla.erf", ty,
+                               {/*f32_vec=*/33.0, /*f64_vec=*/40.0,
+                                /*f32_libm=*/35.0, /*f64_libm=*/50.0}) +
+               SubF32ConvertOverhead(ty);
 
       case HloOpcode::kSin:
       case HloOpcode::kCos:

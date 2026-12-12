@@ -216,7 +216,6 @@ cc_library(
         "//xla:comparison_util",
         "//xla:xla_data_proto_cc",
         "//xla/codegen/intrinsic",
-        "//xla/codegen/intrinsic:erf",
         "//xla/codegen/intrinsic:fpext",
         "//xla/codegen/intrinsic:fptrunc",
         "//xla/codegen/intrinsic:intrinsic_list",

@@ -861,6 +861,8 @@ TEST(CppGenIntrinsicsTest, ResizedKernelsMatchReferenceInAllMigratedLibraries) {
        [](double x) { return std::asin(x); }, 1},
       {::llvm_ir::kTrigLlIr, "acos", false,
        [](double x) { return std::acos(x); }, 1},
+      {::llvm_ir::kYnnpackUnaryLlIr, "erf", false,
+       [](double x) { return std::erf(x); }, 2},
       {::llvm_ir::kYnnpackUnaryLlIr, "exp", true,
        [](double x) { return std::exp(x); }, 1},
       {::llvm_ir::kYnnpackUnaryLlIr, "log", true,

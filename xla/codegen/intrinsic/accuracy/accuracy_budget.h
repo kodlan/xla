@@ -221,7 +221,7 @@ constexpr AccuracyBudget kCosF64Budget = {
 
 // Erf
 constexpr AccuracyBudget kErfF32Budget = {
-    /*cpu=*/{/*regular=*/2,
+    /*cpu=*/{/*regular=*/1,
              /*subnormal=*/0},
     /*gpu=*/
     {/*regular=*/2,

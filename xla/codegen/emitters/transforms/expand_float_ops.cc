@@ -744,7 +744,9 @@ class ExpandFloatOpsPass
     if (approximate_tanh_) {
       mlir::populatePolynomialApproximateTanhPattern(patterns);
     }
-    patterns.add<RewriteErf32Pattern>(&getContext());
+    if (expand_erf_) {
+      patterns.add<RewriteErf32Pattern>(&getContext());
+    }
     if (mlir::failed(
             mlir::applyPatternsGreedily(getOperation(), std::move(patterns)))) {
       signalPassFailure();

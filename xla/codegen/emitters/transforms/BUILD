@@ -181,7 +181,6 @@ cc_library(
         "//xla/codegen/emitters:implicit_arith_op_builder",
         "//xla/codegen/emitters:utils",
         "//xla/codegen/emitters/ir:xla",
-        "//xla/codegen/intrinsic:erf",
         "//xla/codegen/intrinsic:fpext",
         "//xla/codegen/intrinsic:fptrunc",
         "//xla/codegen/intrinsic:intrinsic_list",

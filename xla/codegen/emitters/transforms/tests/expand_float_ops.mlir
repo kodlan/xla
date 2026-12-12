@@ -16,6 +16,7 @@
 // RUN: emitters_opt %s -split-input-file -xla-expand-float-ops="approximate_tanh=false" -canonicalize
 // RUN | FileCheck %s -check-prefixes=CHECK-NO-APPROX-TANH
 // RUN: emitters_opt %s -split-input-file -xla-expand-float-ops="expand_f8_conversions=false" | FileCheck %s --check-prefix=CHECK-NO-F8
+// RUN: emitters_opt %s -split-input-file -xla-expand-float-ops="expand_erf=false" | FileCheck %s --check-prefix=CHECK-NO-ERF
 
 module {
   func.func @tanh(%arg0: f32) -> f32 {
@@ -50,6 +51,11 @@ module {
 // CHECK: arith.cmpf oge
 // CHECK: math.copysign
 // CHECK: arith.select
+
+// CHECK-NO-ERF-LABEL: @erf
+// CHECK-NO-ERF-SAME: (%[[ARG:.*]]: f32) -> f32
+// CHECK-NO-ERF: %[[RES:.*]] = math.erf %[[ARG]] : f32
+// CHECK-NO-ERF: return %[[RES]] : f32
 
 // -----
 

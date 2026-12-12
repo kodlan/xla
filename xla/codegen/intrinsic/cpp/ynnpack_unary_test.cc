@@ -49,6 +49,7 @@ TEST(YnnpackUnaryTest, BitcodeIsTargetIndependentAndVectorized) {
   llvm::raw_string_ostream stream(ir);
   module->print(stream, nullptr);
 
+  EXPECT_THAT(ir, HasSubstr("xla.erf.v4f32"));
   EXPECT_THAT(ir, HasSubstr("xla.exp.v4f32"));
   EXPECT_THAT(ir, HasSubstr("xla.exp.v2f64"));
   EXPECT_THAT(ir, HasSubstr("xla.log.v4f32"));
@@ -140,6 +141,58 @@ TEST(YnnpackUnaryTest, ExpF64IsWithinOneUlp) {
       EXPECT_THAT(xla_exp_f64(-x), NearUlps<double>(std::exp(-x), 1))
           << "x = " << -x;
     }
+  }
+}
+
+float xla_erf_f32(float x) {
+  return xla_erf_v4f32(Vec4f{x, 0.0f, 0.0f, 0.0f})[0];
+}
+
+// The float32 result rounded from the double-precision libm result.
+float RefErfF32(float x) {
+  return static_cast<float>(std::erf(static_cast<double>(x)));
+}
+
+TEST(YnnpackUnaryTest, ErfF32SpecialValues) {
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  constexpr float kMax = std::numeric_limits<float>::max();
+  EXPECT_EQ(xla_erf_f32(0.0f), 0.0f);
+  EXPECT_FALSE(std::signbit(xla_erf_f32(0.0f)));
+  EXPECT_TRUE(std::signbit(xla_erf_f32(-0.0f)));
+  EXPECT_TRUE(std::isnan(xla_erf_f32(std::numeric_limits<float>::quiet_NaN())));
+  // erf(x) is exactly 1 once 1 - erf(x) is below half an ULP of 1.
+  for (float x : {4.0f, 10.0f, kMax, kInf}) {
+    EXPECT_EQ(xla_erf_f32(x), 1.0f) << "x = " << x;
+    EXPECT_EQ(xla_erf_f32(-x), -1.0f) << "x = " << -x;
+  }
+  // erf(3.8) is 1.3 ULPs below 1 and rounds to the float below 1.
+  EXPECT_EQ(xla_erf_f32(3.8f), 0x1.fffffep-1f);
+  EXPECT_EQ(xla_erf_f32(-3.8f), -0x1.fffffep-1f);
+  // The result is 1 from 0x1.f5a8fep+1 on, two floats earlier without FMA.
+  EXPECT_EQ(xla_erf_f32(0x1.f5a8f8p+1f), 0x1.fffffep-1f);
+  EXPECT_EQ(xla_erf_f32(0x1.f5a8fep+1f), 1.0f);
+}
+
+TEST(YnnpackUnaryTest, ErfF32IsWithinThreeUlps) {
+  // Inputs where the kernel is farthest from the reference: 3 floats.
+  for (float x : {0x1.bce2fap-3f, 0x1.999b56p+0f}) {
+    EXPECT_THAT(xla_erf_f32(x), NearUlps<float>(RefErfF32(x), 3))
+        << "x = " << x;
+  }
+  // erf(x) is close to x * 2/sqrt(pi) below 2^-10 and is 1 from 4 on: a coarse
+  // stride there, a fine one in between (~43k inputs, 22k of them in between).
+  const uint32_t min_bits =
+      absl::bit_cast<uint32_t>(std::numeric_limits<float>::min());
+  const uint32_t small_bits = absl::bit_cast<uint32_t>(0x1p-10f);
+  const uint32_t four_bits = absl::bit_cast<uint32_t>(4.0f);
+  const uint32_t max_bits =
+      absl::bit_cast<uint32_t>(std::numeric_limits<float>::max());
+  for (uint32_t bits = min_bits; bits <= max_bits;) {
+    float x = absl::bit_cast<float>(bits);
+    EXPECT_THAT(xla_erf_f32(x), NearUlps<float>(RefErfF32(x), 3))
+        << "x = " << x;
+    EXPECT_EQ(xla_erf_f32(-x), -xla_erf_f32(x)) << "x = " << x;
+    bits += (bits >= small_bits && bits < four_bits) ? 4513 : 99991;
   }
 }
 

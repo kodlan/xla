@@ -263,6 +263,29 @@ class Acos : public Intrinsic<Acos> {
   }
 };
 
+class YnnErf : public Intrinsic<YnnErf> {
+ public:
+  static constexpr absl::string_view kName = "erf";
+
+  // F32 only: F64 erf is left to libm.
+  static std::vector<std::vector<Type>> SupportedVectorTypes(
+      absl::string_view features) {
+    if (!AreCppGenIntrinsicsAvailable()) {
+      return {};
+    }
+    return {
+        {Type::S(xla::F32)},    {Type::V(xla::F32, 2)},  {Type::V(xla::F32, 4)},
+        {Type::V(xla::F32, 8)}, {Type::V(xla::F32, 16)},
+    };
+  }
+
+  static absl::StatusOr<llvm::Function*> CreateDefinition(llvm::Module* module,
+                                                          Type type) {
+    return GetCppGenFunction(module, Name(type),
+                             UnaryFunctionType(module, type));
+  }
+};
+
 class YnnExp : public Intrinsic<YnnExp> {
  public:
   static constexpr absl::string_view kName = "exp";

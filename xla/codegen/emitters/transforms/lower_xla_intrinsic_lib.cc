@@ -43,7 +43,6 @@ limitations under the License.
 #include "xla/codegen/emitters/transforms/passes.h"  // IWYU pragma: keep
 #include "xla/codegen/emitters/utils.h"
 #include "xla/codegen/intrinsic/cpp/intrinsic_declarations.h"
-#include "xla/codegen/intrinsic/erf.h"
 #include "xla/codegen/intrinsic/fpext.h"
 #include "xla/codegen/intrinsic/fptrunc.h"
 #include "xla/codegen/intrinsic/rsqrt.h"

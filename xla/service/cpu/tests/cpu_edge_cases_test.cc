@@ -15,7 +15,10 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -24,6 +27,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/shape_util.h"
@@ -510,6 +514,58 @@ ENTRY main {
       const Literal result,
       Execute(std::move(module), {&p0, &p1}, /*run_hlo_passes=*/false));
   EXPECT_EQ(result, LiteralUtil::CreateR1<float>({-1.0f, 2.0f, -3.0f, 4.0f}));
+}
+
+// erf must not depend on the shape of its operand: a scalar and an array are
+// lowered to the same kernel. The inputs cover the range where erf reaches 1:
+// two kernels differ there first, and a result must not go above 1.
+TEST_F(CpuEdgeCasesTest, ErfF32ScalarMatchesArrayAndSaturates) {
+  constexpr absl::string_view kArrayHloText = R"hlo(
+HloModule m
+
+ENTRY main {
+  x = f32[14] parameter(0)
+  ROOT r = f32[14] erf(x)
+}
+)hlo";
+  constexpr absl::string_view kScalarHloText = R"hlo(
+HloModule m
+
+ENTRY main {
+  x = f32[] parameter(0)
+  ROOT r = f32[] erf(x)
+}
+)hlo";
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  const std::vector<float> inputs = {0.0f,  0.1f,  -0.9f,   1.5f,  3.7f,
+                                     3.75f, 3.8f,  -3.8f,   3.83f, 3.9f,
+                                     4.0f,  -4.0f, 1.0e10f, kInf};
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> array_module,
+                       ParseAndReturnVerifiedModule(kArrayHloText));
+  Literal array_input = LiteralUtil::CreateR1<float>(inputs);
+  ASSERT_OK_AND_ASSIGN(const Literal array_result,
+                       Execute(std::move(array_module), {&array_input}));
+  absl::Span<const float> array_data = array_result.data<float>();
+  ASSERT_EQ(array_data.size(), inputs.size());
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> scalar_module,
+                         ParseAndReturnVerifiedModule(kScalarHloText));
+    Literal scalar_input = LiteralUtil::CreateR0<float>(inputs[i]);
+    ASSERT_OK_AND_ASSIGN(const Literal scalar_result,
+                         Execute(std::move(scalar_module), {&scalar_input}));
+    EXPECT_EQ(scalar_result.data<float>()[0], array_data[i])
+        << "x = " << inputs[i];
+    // The float below 1 from 3.8 to 3.9, exactly +-1 from 4 on.
+    if (std::abs(inputs[i]) >= 4.0f) {
+      EXPECT_EQ(array_data[i], std::copysign(1.0f, inputs[i]))
+          << "x = " << inputs[i];
+    } else if (std::abs(inputs[i]) >= 3.8f) {
+      EXPECT_EQ(array_data[i], std::copysign(0x1.fffffep-1f, inputs[i]))
+          << "x = " << inputs[i];
+    } else {
+      EXPECT_LT(std::abs(array_data[i]), 1.0f) << "x = " << inputs[i];
+    }
+  }
 }
 
 }  // namespace

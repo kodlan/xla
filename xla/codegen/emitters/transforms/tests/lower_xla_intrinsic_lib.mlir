@@ -118,10 +118,10 @@ module {
   }
 }
 
+// f64 erf has no XLA intrinsic. It is left for the libm conversion.
 // CHECK-LABEL: @erf64
-// CHECK-NOT: math.erf
-// CHECK: %[[ERF_CALL:.*]] = call @xla.erf.f64
-// CHECK: return %[[ERF_CALL]]
+// CHECK: %[[ERF:.*]] = math.erf %{{.*}} : f64
+// CHECK: return %[[ERF]]
 
 
 // -----
@@ -134,8 +134,8 @@ module {
 }
 
 // CHECK-LABEL: @erf64_vector
-// CHECK-NOT: math.erf
-// CHECK-COUNT-4: call @xla.erf.f64
+// CHECK: %[[ERF:.*]] = math.erf %{{.*}} : vector<4xf64>
+// CHECK: return %[[ERF]]
 
 // -----
 

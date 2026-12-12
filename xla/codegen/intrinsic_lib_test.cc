@@ -358,6 +358,28 @@ TEST(IntrinsicLibTest, WideExpDefinitionsMatchScalar) {
   ExpectWideDefinitionsMatchScalar("exp");
 }
 
+TEST(IntrinsicLibTest, WideErfDefinitionsMatchScalar) {
+  if (!AreCppGenIntrinsicsAvailable()) {
+    GTEST_SKIP();
+  }
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  // Zeros, infinities, NaN, the three intervals of the kernel (they meet at
+  // 0.8 and 1.6) and both sides of the point from which the result is 1.
+  const std::array<float, 16> x = {
+      0.0f,           -0.0f,
+      kInf,           -kInf,
+      1e-6f,          0.35f,
+      -0.79f,         0.81f,
+      -1.59f,         1.61f,
+      3.7f,           -3.8f,
+      0x1.f5a8fcp+1f, 0x1.f5a8fep+1f,
+      4.0f,           std::numeric_limits<float>::quiet_NaN()};
+  ExpectWideDefinitionMatchesScalar<2>("erf", x);
+  ExpectWideDefinitionMatchesScalar<4>("erf", x);
+  ExpectWideDefinitionMatchesScalar<8>("erf", x);
+  ExpectWideDefinitionMatchesScalar<16>("erf", x);
+}
+
 TEST(IntrinsicLibTest, SinAndCosVectorizations) {
   auto descs_with_prefix = [](absl::string_view features,
                               absl::string_view prefix) {
@@ -505,15 +527,15 @@ TEST(IntrinsicLibTest, DefineIntrinsicFunctionsLinksCppGenOnDemand) {
     return defined_names;
   };
 
-  // Non-CppGen intrinsic (`erf`) must not pull in any CppGen functions.
+  // Non-CppGen intrinsic (`tanh`) must not pull in any CppGen functions.
   EXPECT_THAT(define_single_call(R"(
-    declare <4 x float> @xla.erf.v4f32(<4 x float>)
+    declare <4 x float> @xla.tanh.v4f32(<4 x float>)
     define <4 x float> @kernel(<4 x float> %x) {
-      %r = call <4 x float> @xla.erf.v4f32(<4 x float> %x)
+      %r = call <4 x float> @xla.tanh.v4f32(<4 x float> %x)
       ret <4 x float> %r
     }
   )"),
-              UnorderedElementsAre("kernel", "xla.erf.v4f32"));
+              UnorderedElementsAre("kernel", "xla.tanh.v4f32"));
 
   // Every unary intrinsic exposed by `Vectorizations()` must be defined on
   // demand without pulling in sibling widths or unrelated `xla.*` intrinsics
@@ -558,9 +580,9 @@ TEST(IntrinsicLibTest, DefineIntrinsicFunctionsLinksCppGenOnDemand) {
     }
   }
   EXPECT_THAT(tested,
-              IsSupersetOf({"xla.atan.f32", "xla.exp.f32", "xla.exp2.f32",
-                            "xla.expm1.f32", "xla.sin.f32", "xla.sinh.f32",
-                            "xla.log.f32"}));
+              IsSupersetOf({"xla.atan.f32", "xla.erf.f32", "xla.exp.f32",
+                            "xla.exp2.f32", "xla.expm1.f32", "xla.sin.f32",
+                            "xla.sinh.f32", "xla.log.f32"}));
 }
 
 TEST(IntrinsicLibTest, FpTruncAndFpExtVectorizationsRespectMaxBitWidth) {
