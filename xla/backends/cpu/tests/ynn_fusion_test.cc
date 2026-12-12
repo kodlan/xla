@@ -19,6 +19,7 @@ limitations under the License.
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -33,6 +34,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/error_spec.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
@@ -926,6 +928,36 @@ class YnnExpFlushToZeroTest : public HloInterpreterReferenceMixin<HloTestBase> {
 TEST_F(YnnExpFlushToZeroTest, ExpNearSmallestNormal) {
   RunExpNearSmallestNormalTest<float>("f32");
   RunExpNearSmallestNormalTest<double>("f64");
+}
+
+using YnnErfSaturationTest = HloTestBase;
+
+// erf(x) must be exactly 1 for large x. The tolerance of YnnUnaryOpTest also
+// accepts the float below 1.
+TEST_F(YnnErfSaturationTest, ErfF32ReachesOne) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule erf_saturation
+
+    ynn_fusion {
+      %input = f32[8] parameter(0)
+      ROOT %output = f32[8] erf(%input)
+    }
+
+    ENTRY entry {
+      %p0 = f32[8] parameter(0)
+      ROOT %fusion = f32[8] fusion(%p0), kind=kCustom, calls=ynn_fusion,
+        backend_config={"fusion_config": {kind: "__ynn_fusion"}}
+    })hlo";
+  constexpr float kMax = std::numeric_limits<float>::max();
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  Literal p0 = LiteralUtil::CreateR1<float>(
+      {4.0f, 10.0f, kMax, kInf, -4.0f, -10.0f, -kMax, -kInf});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(const Literal result, Execute(std::move(module), {&p0},
+                                                     /*run_hlo_passes=*/false));
+  EXPECT_EQ(result, LiteralUtil::CreateR1<float>(
+                        {1.0f, 1.0f, 1.0f, 1.0f, -1.0f, -1.0f, -1.0f, -1.0f}));
 }
 
 }  // namespace
